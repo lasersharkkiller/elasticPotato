@@ -276,6 +276,26 @@ function _Test-IPRoutable {
     } catch { return $false }
 }
 
+# The builder's names for the lists that callers here know by a dotted name. The
+# dotted names stay in use everywhere else: _Normalize-FidValue and the win-api gate
+# in the manifest depend on them.
+$script:_fidIndexNames = @{
+    'mitre.technique'       = 'mitre-technique'
+    'cert.status'           = 'cert-status'
+    'cert.publisher'        = 'cert-publisher'
+    'behavior.win_api_call' = 'win-api'
+}
+
+function _Get-FidIndexName {
+    <#
+    .SYNOPSIS Map a dimension to the name used in fidelity-<name>.json and in the
+              manifest's dimension_meta. Names without a mapping are returned as is.
+    #>
+    param([string]$Dimension)
+    if ($script:_fidIndexNames.ContainsKey($Dimension)) { return $script:_fidIndexNames[$Dimension] }
+    return $Dimension
+}
+
 function _Load-DimensionLazy {
     <#
     .SYNOPSIS Read fidelity-<dim>.json on first access; cache in $script:_fid.
@@ -283,7 +303,7 @@ function _Load-DimensionLazy {
     param([string]$Dimension)
     if ($script:_fid.ContainsKey($Dimension)) { return }
     if (-not $script:_fidBaselineRoot) { return }
-    $safeDim = $Dimension -replace '[^a-zA-Z0-9._-]', '-'
+    $safeDim = (_Get-FidIndexName -Dimension $Dimension) -replace '[^a-zA-Z0-9._-]', '-'
     $path    = Join-Path $script:_fidBaselineRoot "fidelity-$safeDim.json"
     if (-not (Test-Path $path)) {
         # Mark as loaded-but-empty so we don't retry
@@ -500,7 +520,14 @@ function Get-ArtifactRiskScore {
 
     $m      = [int]($e.M)
     $g      = [int]($e.G)
-    $l      = if ($e.PSObject.Properties['L_count']) { [int]$e.L_count } elseif ($e.PSObject.Properties['L']) { [int]$e.L } else { 0 }
+    # L is the builder's list of legitimate file names; an older schema stored a number.
+    $lNames = @()
+    $l      = 0
+    if ($e.PSObject.Properties['L']) {
+        if ($e.L -is [ValueType]) { $l = [int]$e.L }
+        else { $lNames = @($e.L | Where-Object { $_ }); $l = $lNames.Count }
+    }
+    if ($e.PSObject.Properties['L_count']) { $l = [int]$e.L_count }
     $rs     = if ($e.PSObject.Properties['RiskScore']) { [double]$e.RiskScore } else { 0.0 }
     $conf   = if ($e.PSObject.Properties['Confidence']) { [double]$e.Confidence } else { 0.0 }
     $pmi    = if ($e.PSObject.Properties['PMI']) { [double]$e.PMI } else { 0.0 }
@@ -508,7 +535,7 @@ function Get-ArtifactRiskScore {
     $u      = if ($e.PSObject.Properties['U']) { [bool]$e.U } else { ($s100 -ge 95 -and $conf -ge 0.4) }
     $r      = if ($e.PSObject.Properties['R']) { [bool]$e.R } else { ($s100 -ge 85 -and $s100 -lt 95 -and $conf -ge 0.4) }
     $vp     = if ($e.PSObject.Properties['VerdictPoints']) { [int]$e.VerdictPoints } else { 0 }
-    $legit  = if ($e.PSObject.Properties['LegitNames'])    { @($e.LegitNames) } else { @() }
+    $legit  = if ($e.PSObject.Properties['LegitNames'])    { @($e.LegitNames) } else { $lNames }
 
     # Minimum-evidence gate mirror of builder
     if (($m + $g) -lt 5) { $vp = 0 }
@@ -1166,9 +1193,12 @@ function Invoke-ElasticAlertAgentAnalysis {
         )
 
         # Build the value->dimension seed table.
+        # These tables are keyed by observed names. If an item is itself named "keys",
+        # "values" or "count", $table.Keys returns that item instead of the key list, so
+        # use get_Keys() / get_Values() / get_Count() on every table keyed by data.
         $itemMap = @{}
-        if ($IndicatorsByDimension -and $IndicatorsByDimension.Count -gt 0) {
-            foreach ($k in $IndicatorsByDimension.Keys) {
+        if ($IndicatorsByDimension -and $IndicatorsByDimension.get_Count() -gt 0) {
+            foreach ($k in $IndicatorsByDimension.get_Keys()) {
                 if ($k -and $k.Length -ge 1) { $itemMap[$k] = $IndicatorsByDimension[$k] }
             }
         }
@@ -1177,7 +1207,7 @@ function Invoke-ElasticAlertAgentAnalysis {
                 if (-not $itemMap.ContainsKey($ind)) { $itemMap[$ind] = 'unknown' }
             }
         }
-        if ($itemMap.Count -eq 0) {
+        if ($itemMap.get_Count() -eq 0) {
             return @{ ArtifactCount = 0; HitsCount = 0; Mode = 'no-artifacts' }
         }
 
@@ -1195,13 +1225,13 @@ function Invoke-ElasticAlertAgentAnalysis {
             Write-Host "    [!] No fidelity index found at: $baselineRoot" -ForegroundColor Yellow
             Write-Host "    [!] Run Build-VTFidelityIndex once for full database coverage." -ForegroundColor Yellow
             Write-Host "    [!] Fidelity queries will return empty; consumers fall back to Get-IndicatorFidelity live scan." -ForegroundColor Yellow
-            return @{ ArtifactCount = $itemMap.Count; HitsCount = 0; Mode = $mode }
+            return @{ ArtifactCount = $itemMap.get_Count(); HitsCount = 0; Mode = $mode }
         }
 
-        Write-Host "    Prefetching fidelity ($mode) for $($itemMap.Count) artifacts..." -ForegroundColor DarkGray
+        Write-Host "    Prefetching fidelity ($mode) for $($itemMap.get_Count()) artifacts..." -ForegroundColor DarkGray
         $hits = 0
         try {
-            foreach ($ind in $itemMap.Keys) {
+            foreach ($ind in $itemMap.get_Keys()) {
                 $dim = $itemMap[$ind]
                 # Get-ArtifactRiskScore lazy-loads $script:_fid[$dim] on first
                 # touch per dimension; this loop warms every dim the seed set
@@ -1213,8 +1243,8 @@ function Invoke-ElasticAlertAgentAnalysis {
         } catch {
             Write-Host "    [!] Fidelity prefetch failed partway: $($_.Exception.Message)" -ForegroundColor Yellow
         }
-        Write-Host "    Prefetch complete ($mode): $($itemMap.Count) artifacts, $hits with malware association" -ForegroundColor DarkGray
-        return @{ ArtifactCount = $itemMap.Count; HitsCount = $hits; Mode = $mode }
+        Write-Host "    Prefetch complete ($mode): $($itemMap.get_Count()) artifacts, $hits with malware association" -ForegroundColor DarkGray
+        return @{ ArtifactCount = $itemMap.get_Count(); HitsCount = $hits; Mode = $mode }
     }
 
     # -----------------------------------------------------------------------
@@ -4418,10 +4448,10 @@ Significance: This coordinated sequence is indicative of a post-exploitation fra
         # print and count in $script:_dimRiskStats.
         foreach ($n in $apiNames) { & $_addToInd $n 'behavior.win_api_call' }
 
-        $allArtifacts = @($indByDim.Keys) | Where-Object { $_ -and $_.Length -gt 0 } | Select-Object -Unique
+        $allArtifacts = @($indByDim.get_Keys()) | Where-Object { $_ -and $_.Length -gt 0 } | Select-Object -Unique
 
         $_fidMode = if ($script:_fidUseNewScoring) { 'dim-aware index' } else { 'legacy index' }
-        Write-Host "`n[+] Batch fidelity scan: $($allArtifacts.Count) unique artifacts ($($indByDim.Count) dim-tagged, mode: $_fidMode)..." -ForegroundColor DarkCyan
+        Write-Host "`n[+] Batch fidelity scan: $($allArtifacts.Count) unique artifacts ($($indByDim.get_Count()) dim-tagged, mode: $_fidMode)..." -ForegroundColor DarkCyan
         # PHASE B PART 2 CLEANUP: the batch scan now just prefetches into
         # $script:_fid (via Import-FidelityIndices + Get-ArtifactRiskScore)
         # and logs its own stats internally. Consumer reads route through
@@ -4431,7 +4461,7 @@ Significance: This coordinated sequence is indicative of a post-exploitation fra
         # Per-dimension seed counts alongside the existing api_events count so analysts
         # can see how many process.Ext.api.name values entered the fidelity index. Actual
         # hit counts land in $script:_dimRiskStats after Add-FidelityHit runs.
-        $dimSeedCounts = $indByDim.Values | Group-Object | Sort-Object Count -Descending | ForEach-Object { "$($_.Name)=$($_.Count)" }
+        $dimSeedCounts = $indByDim.get_Values() | Group-Object | Sort-Object Count -Descending | ForEach-Object { "$($_.Name)=$($_.Count)" }
         if ($dimSeedCounts) {
             Write-Host "    Fidelity seed by dimension: $($dimSeedCounts -join ', ')" -ForegroundColor DarkGray
         }
@@ -4508,7 +4538,7 @@ Significance: This coordinated sequence is indicative of a post-exploitation fra
         $directUnique = @()
         $directRare   = @()
         if ($script:_indByDimCache) {
-            foreach ($v in $script:_indByDimCache.Keys) {
+            foreach ($v in $script:_indByDimCache.get_Keys()) {
                 $fid = _FidGet -Value $v -Dimension $script:_indByDimCache[$v]
                 if ($fid) {
                     if     ($fid.Unique) { $directUnique += $v }
@@ -4627,7 +4657,7 @@ Significance: This coordinated sequence is indicative of a post-exploitation fra
                 $perProcArt[$pn].topMemPaths  = @($allMemPaths  | Select-Object -Unique | Select-Object -First 3)
             }
 
-            Write-Host "       -> Offline perProcArt: $($perProcArt.Count) processes with artifact data" -ForegroundColor DarkGray
+            Write-Host "       -> Offline perProcArt: $($perProcArt.get_Count()) processes with artifact data" -ForegroundColor DarkGray
 
             # ---- IOC/YARA Scanner: SKIPPED in offline mode ----
             # Thor/Loki scan PE binaries for YARA signature matches. In offline mode
@@ -5562,7 +5592,8 @@ Significance: This coordinated sequence is indicative of a post-exploitation fra
                 foreach ($dim in $script:_dimVerdictPoints.Keys) {
                     $pts = [int]$script:_dimVerdictPoints[$dim]
                     $cap = $null
-                    try { $cap = $script:_fidManifest.dimension_meta.$dim.max_verdict_points } catch {}
+                    $metaName = _Get-FidIndexName -Dimension $dim
+                    try { $cap = $script:_fidManifest.dimension_meta.$metaName.max_verdict_points } catch {}
                     if ($null -eq $cap) { $cap = 40 }   # safety default
                     $bScore += [Math]::Min([int]$cap, $pts)
                 }
