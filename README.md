@@ -4,6 +4,10 @@ Interactive PowerShell triage toolkit for security operations. Bridges live Elas
 
 Sister repo: [`statisticalDifferentialPotato`](https://github.com/lasersharkkiller/statisticalDifferentialPotato) — builds the `fidelity-index.json` this toolkit consumes.
 
+<p>
+  <a href="https://www.kickstarter.com/projects/free-edr/cybersecurity-for-everyone-beyond-the-snapshot"><img src="https://macaronirockets.com/assets/img/kickstarter/kickstarter-logo-k-green.png" alt="" height="22" align="absmiddle"> <strong>Support Us on Kickstarter</strong></a>
+</p>
+
 ---
 
 ## Menu at a glance
